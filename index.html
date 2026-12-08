@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+    <title>TomorrowOS</title>
+    <link rel="stylesheet" href="./host/shell.css" />
+    <!-- The Android app serves host-config.js itself so it can add the device settings. -->
+    <script src="./host-config.js"></script>
+    <script>
+      // The Android app replaces the token when it serves this page. The bridge
+      // script reads it once and removes it.
+      window.__tosNativeToken = "{{TOKEN}}";
+    </script>
+    <script>
+      (function () {
+        var params = new URLSearchParams(location.search);
+        var config = window.TOMORROWOS_HOST_CONFIG || {};
+        var reopen = false;
+        try { reopen = localStorage.getItem("tomorrowos.openRuntimeSetup") === "1"; } catch (err) { reopen = false; }
+        var parsed = null;
+        try { parsed = JSON.parse(localStorage.getItem("tomorrowos.runtimeSource") || "null"); } catch (err) { parsed = null; }
+        var decided = !!(parsed && parsed.decided) || config.autoStart === true;
+        var hasNative = !!(window.TomorrowOSNative && typeof window.TomorrowOSNative.call === "function");
+        if (hasNative && (params.get("runtimeSetup") === "1" || reopen || !decided)) {
+          document.documentElement.dataset.runtime = "setup";
+          return;
+        }
+        document.documentElement.dataset.runtime = "status";
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="runtimeSetup">
+      <section class="runtime-card">
+        <p class="runtime-kicker">Runtime</p>
+        <h1 id="runtimeTitle">Runtime address</h1>
+        <p id="runtimeIntro">
+          Enter the Runtime address for this screen. Leave it empty to download from https://tmr.sh/runtime and check that address for updates each time the screen starts.
+        </p>
+        <input
+          id="sourceUrlInput"
+          type="text"
+          readonly
+          autocomplete="off"
+          spellcheck="false"
+          placeholder="https://tmr.sh/runtime"
+          aria-label="Runtime URL"
+        />
+        <p id="sourceError"></p>
+        <div class="runtime-actions">
+          <button type="button" id="sourceSaveBtn">Continue</button>
+          <button type="button" id="sourceBuiltinBtn" class="runtime-secondary" hidden>Continue with built-in application</button>
+        </div>
+        <p class="runtime-hint">USB keyboard types into the address. Enter opens the on-screen keyboard. Down moves to the buttons.</p>
+        <div id="sourceKeyboard" class="runtime-keyboard" aria-label="On-screen keyboard"></div>
+      </section>
+    </div>
+
+    <div id="runtimeStatus" aria-live="polite">
+      <section class="runtime-status-card">
+        <p id="runtimeStatusTitle">Starting</p>
+        <p id="runtimeStatusMessage">Starting…</p>
+        <p id="runtimeStatusDetail"></p>
+        <p class="runtime-hint">Press 0000 while this screen is visible to change the application source. Press 9999 to change the Runtime address.</p>
+      </section>
+    </div>
+
+    <iframe id="externalAppFrame" title="Application"></iframe>
+
+    <script src="./host/native-bridge.js"></script>
+    <script src="./host/novastar-host.js"></script>
+    <script src="./host/runtime-manager.js"></script>
+  </body>
+</html>

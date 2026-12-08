@@ -1,0 +1,12 @@
+{
+  "name": "tomorrowos-host-novastar",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "stage": "node cli/build.js --stage-only",
+    "build": "node cli/build.js",
+    "build:debug": "node cli/build.js --debug",
+    "test": "node test/smoke.mjs"
+  }
+}

@@ -47,7 +47,7 @@ class HostConfig {
         config.put("id", HostConstants.HOST_ID)
         config.put("runtimeBase", "./")
         config.put("defaultRuntimeUrl", HostConstants.DEFAULT_RUNTIME_URL)
-        config.put("autoStart", true)
+        config.put("autoStart", false)
         val provisioned = synchronized(this) {
             val value = pendingRuntimeUrl
             pendingRuntimeUrl = null

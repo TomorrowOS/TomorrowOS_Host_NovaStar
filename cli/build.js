@@ -70,7 +70,7 @@ function stageWeb() {
   // The app serves its own host-config.js at run time. This copy is the fallback.
   fs.writeFileSync(
     path.join(WWW_DIR, "host-config.js"),
-    "window.TOMORROWOS_HOST_CONFIG = { id: \"novastar\", runtimeBase: \"./\", defaultRuntimeUrl: \"https://tmr.sh/runtime\", autoStart: true };\n"
+    "window.TOMORROWOS_HOST_CONFIG = { id: \"novastar\", runtimeBase: \"./\", defaultRuntimeUrl: \"https://tmr.sh/runtime\", autoStart: false };\n"
   );
   console.log(`Web files staged in ${WWW_DIR}`);
 }

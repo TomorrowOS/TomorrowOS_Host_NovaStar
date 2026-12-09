@@ -301,7 +301,7 @@
         );
         return {
           path: result.path,
-          fullPath: result.path,
+          fullPath: result.url || result.path,
           fileUrl: result.url,
           fileName: String(result.path || fileName).split("/").pop()
         };

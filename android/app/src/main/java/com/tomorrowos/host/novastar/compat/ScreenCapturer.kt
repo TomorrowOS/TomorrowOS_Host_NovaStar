@@ -3,8 +3,10 @@ package com.tomorrowos.host.novastar.compat
 import android.app.Activity
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.os.Build
 import android.os.Handler
+import android.util.Log
 import android.view.PixelCopy
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -13,12 +15,13 @@ import java.util.concurrent.Executor
 /**
  * Takes a picture of what the screen shows.
  *
- * Android 8 and later: PixelCopy copies the finished window, so the video (drawn
- * on texture views) and the web page are in the picture.
- * Before Android 8: the views are drawn into a bitmap. The web page is in the
- * picture, the video is not.
+ * When the app is signed with the platform key (READ_FRAME_BUFFER granted), this
+ * captures the full composited display via SurfaceControl.screenshot, which includes
+ * SurfaceView video layers and the web page.
+ * Otherwise it falls back to PixelCopy (Android 8+) or decorView.draw.
  */
 object ScreenCapturer {
+    private const val TAG = "TomorrowOS.Screen"
     private const val MAX_LONG_EDGE = 1920
     private const val JPEG_QUALITY = 80
 
@@ -31,6 +34,73 @@ object ScreenCapturer {
             done(Result.failure(IOException("The screen is not ready")))
             return
         }
+
+        worker.execute {
+            val systemBitmap = captureSystemDisplay(width, height)
+            if (systemBitmap != null) {
+                done(encode(systemBitmap))
+                return@execute
+            }
+            mainHandler.post {
+                captureWindowFallback(activity, mainHandler, worker, width, height, done)
+            }
+        }
+    }
+
+    /**
+     * Captures the composited display through hidden SurfaceControl.screenshot APIs.
+     * Requires android.permission.READ_FRAME_BUFFER (signature permission).
+     */
+    private fun captureSystemDisplay(width: Int, height: Int): Bitmap? {
+        return try {
+            val clazz = Class.forName("android.view.SurfaceControl")
+            // Android 9 / 10 / 11: screenshot(Rect sourceCrop, int width, int height, int rotation)
+            val bitmap = try {
+                val method = clazz.getDeclaredMethod(
+                    "screenshot",
+                    Rect::class.java,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType
+                )
+                method.invoke(null, Rect(), width, height, 0) as? Bitmap
+            } catch (_: NoSuchMethodException) {
+                null
+            } ?: try {
+                // Older signature: screenshot(int width, int height)
+                val method = clazz.getDeclaredMethod(
+                    "screenshot",
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType
+                )
+                method.invoke(null, width, height) as? Bitmap
+            } catch (_: NoSuchMethodException) {
+                null
+            }
+
+            if (bitmap == null) return null
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && bitmap.config == Bitmap.Config.HARDWARE) {
+                val copy = bitmap.copy(Bitmap.Config.ARGB_8888, false)
+                bitmap.recycle()
+                copy
+            } else {
+                bitmap
+            }
+        } catch (error: Throwable) {
+            Log.d(TAG, "System display capture unavailable, falling back to window capture: ${error.message}")
+            null
+        }
+    }
+
+    private fun captureWindowFallback(
+        activity: Activity,
+        mainHandler: Handler,
+        worker: Executor,
+        width: Int,
+        height: Int,
+        done: (Result<ByteArray>) -> Unit
+    ) {
+        val decor = activity.window.decorView
         val bitmap = try {
             Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         } catch (error: OutOfMemoryError) {

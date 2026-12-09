@@ -12,6 +12,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import com.tomorrowos.host.novastar.HostExecutors
@@ -23,13 +24,11 @@ import org.json.JSONObject
  * A new clip is prepared on the idle view, below the view that is on screen. When
  * the new clip has drawn its first frame it is raised above the old one and the
  * old player is released, so there is no black gap between clips. Only the player
- * for the clip on screen and the one being prepared exist at the same time, which
- * matters on a 1 GB device.
+ * for the clip on screen and the one being prepared exist at the same time, and
+ * ExoPlayer's buffer is capped with DefaultLoadControl for 1 GB devices.
  *
  * The views are never removed or made transparent while in use: a texture view
  * only receives frames while it is drawn. Their order is set with the z value.
- * Texture views are drawn into the window, so a screenshot of the window contains
- * the video.
  *
  * Every method must be called on the main thread.
  */
@@ -213,7 +212,14 @@ class VideoLayer(
             .setConnectTimeoutMs(15000)
             .setReadTimeoutMs(30000)
         val sources = DefaultMediaSourceFactory(DefaultDataSource.Factory(context, http))
-        return ExoPlayer.Builder(context).setMediaSourceFactory(sources).build()
+        val loadControl = DefaultLoadControl.Builder()
+            .setBufferDurationsMs(1000, 3000, 100, 250)
+            .setTargetBufferBytes(8 * 1024 * 1024)
+            .build()
+        return ExoPlayer.Builder(context)
+            .setMediaSourceFactory(sources)
+            .setLoadControl(loadControl)
+            .build()
     }
 
     // The view is turned, not the video, so the same call works on every version.

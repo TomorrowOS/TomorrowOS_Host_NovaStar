@@ -13,8 +13,10 @@ class HostWebViewClient(
     private val onRenderProcessGone: () -> Unit
 ) : WebViewClient() {
 
+    private val crossOrigin = CrossOriginProxy()
+
     override fun shouldInterceptRequest(view: WebView, request: WebResourceRequest): WebResourceResponse? {
-        return server.intercept(request)
+        return server.intercept(request) ?: crossOrigin.handle(request)
     }
 
     // The top page may only be the host page. An application inside its frame can

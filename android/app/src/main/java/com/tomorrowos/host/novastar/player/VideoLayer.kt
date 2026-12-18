@@ -15,6 +15,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import com.tomorrowos.host.novastar.HostExecutors
 import org.json.JSONObject
 
@@ -216,9 +217,15 @@ class VideoLayer(
             .setBufferDurationsMs(1000, 3000, 100, 250)
             .setTargetBufferBytes(8 * 1024 * 1024)
             .build()
+        val trackSelector = DefaultTrackSelector(context).apply {
+            parameters = buildUponParameters()
+                .setExceedRendererCapabilitiesIfNecessary(false)
+                .build()
+        }
         return ExoPlayer.Builder(context)
             .setMediaSourceFactory(sources)
             .setLoadControl(loadControl)
+            .setTrackSelector(trackSelector)
             .build()
     }
 

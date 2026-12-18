@@ -564,6 +564,142 @@
   RT.runtimePathExists = pathExists;
   RT.removeRuntimeTree = removeTree;
 
+  // Built-in application file services. Scoped to `downloads/tomorrowos` and
+  // never exposed to third-party apps through the runtime bridge.
+  const BUILTIN_ROOT = "downloads/tomorrowos";
+  const BUILTIN_MEDIA_DIR = `${BUILTIN_ROOT}/current/media`;
+  const BUILTIN_WIDGET_ROOT = `${BUILTIN_ROOT}/current/widgets`;
+  const BUILTIN_GUEST_TOP_DIRS = ["apps", "guest"];
+  const activeBuiltinDownloadTags = new Set();
+  let builtinDownloadCounter = 0;
+
+  function safeBuiltinPath(input) {
+    const raw = String(input || "").trim().replace(/\\/g, "/");
+    if (!raw || raw.includes("..")) throw new Error("Builtin file path is not allowed");
+    const relative = raw.replace(/^\/+/, "");
+    const full = relative.startsWith(`${BUILTIN_ROOT}/`) || relative === BUILTIN_ROOT
+      ? relative
+      : `${BUILTIN_ROOT}/${relative}`;
+    if (full !== BUILTIN_ROOT && !full.startsWith(`${BUILTIN_ROOT}/`)) {
+      throw new Error("Builtin file path is not allowed");
+    }
+    return full;
+  }
+
+  function builtinToPlayableUri(localPath) {
+    const value = String(localPath || "");
+    if (/^(file|https?|blob|data):/i.test(value)) return value;
+    const cleaned = value.trim().replace(/\\/g, "/").replace(/^\/+/, "");
+    let relative = null;
+    if (cleaned === BUILTIN_ROOT) relative = "";
+    else if (cleaned.startsWith(`${BUILTIN_ROOT}/`)) relative = cleaned.slice(BUILTIN_ROOT.length + 1);
+    if (relative == null) return value;
+    const segments = relative.split("/").filter(Boolean);
+    const guest = BUILTIN_GUEST_TOP_DIRS.includes(segments[0]) ||
+      (segments[0] === "current" && segments[1] === "widgets");
+    const origin = guest
+      ? `${root.location.protocol}//guest.${root.location.host}`
+      : root.location.origin;
+    return `${origin}/files/${segments.map(encodeURIComponent).join("/")}`;
+  }
+
+  const builtinFiles = {
+    mediaDir: BUILTIN_MEDIA_DIR,
+    widgetRoot: BUILTIN_WIDGET_ROOT,
+
+    async ensureDir(path) {
+      await native.call("fs.ensureDir", { path: safeBuiltinPath(path) });
+    },
+
+    async exists(path) {
+      if (typeof path !== "string" || !path.trim()) return false;
+      try {
+        const stat = await native.call("fs.stat", { path: safeBuiltinPath(path) });
+        return stat?.exists === true;
+      } catch {
+        return false;
+      }
+    },
+
+    async stat(path) {
+      try {
+        const safe = safeBuiltinPath(path);
+        const stat = await native.call("fs.stat", { path: safe });
+        const exists = stat?.exists === true;
+        return {
+          exists,
+          isDirectory: stat?.isDirectory === true,
+          size: Number(stat?.size) || 0,
+          fullPath: exists ? safe : null,
+          fileUrl: exists ? builtinToPlayableUri(safe) : null
+        };
+      } catch {
+        return { exists: false, isDirectory: false, size: 0, fullPath: null, fileUrl: null };
+      }
+    },
+
+    findFile(rootPath, name, maxDepth) {
+      return native.call("fs.findFile", {
+        root: safeBuiltinPath(rootPath),
+        name,
+        depth: Number.isFinite(maxDepth) ? maxDepth : 4
+      }).then((found) => found || null).catch(() => null);
+    },
+
+    async toUrl(path) {
+      try {
+        return await native.call("fs.toUrl", { path: safeBuiltinPath(path) });
+      } catch {
+        return builtinToPlayableUri(path);
+      }
+    },
+
+    toPlayableUri: builtinToPlayableUri,
+
+    async download(args, onProgress) {
+      const url = typeof args?.url === "string" ? args.url.trim() : "";
+      if (!/^https?:\/\//i.test(url)) throw new Error("Download URL must be http(s)");
+      const dir = safeBuiltinPath(args?.destination || BUILTIN_MEDIA_DIR);
+      const fileName = String(args?.fileName || "").trim();
+      builtinDownloadCounter += 1;
+      const tag = `builtin_${Date.now()}_${builtinDownloadCounter}`;
+      activeBuiltinDownloadTags.add(tag);
+      try {
+        const result = await native.call(
+          "net.download",
+          { tag, url, dir, fileName, stallMs: 120000 },
+          (progress) => {
+            if (typeof onProgress === "function") {
+              onProgress(Number(progress?.receivedSize) || 0, Number(progress?.totalSize) || 0);
+            }
+          }
+        );
+        if (!result?.path) throw new Error("Download finished without a file");
+        return result.path;
+      } finally {
+        activeBuiltinDownloadTags.delete(tag);
+      }
+    },
+
+    cancelDownload() {
+      const tags = Array.from(activeBuiltinDownloadTags);
+      activeBuiltinDownloadTags.clear();
+      tags.forEach((tag) => {
+        native.call("net.cancel", { tag }).catch(() => {});
+      });
+    },
+
+    async extract(archivePath, targetDir) {
+      const safeTarget = safeBuiltinPath(targetDir);
+      await native.call("fs.extract", { archive: safeBuiltinPath(archivePath), target: safeTarget });
+      return safeTarget;
+    },
+
+    async readMagicHex() {
+      return null;
+    }
+  };
+
   root.TomorrowOSHost = {
     id: "novastar",
     getInfo,
@@ -593,6 +729,7 @@
       return () => keyListeners.delete(listener);
     },
     createAppPlatform,
+    builtinFiles,
     openBuiltin() { root.location.replace("builtin/index.html"); }
   };
 })(window);

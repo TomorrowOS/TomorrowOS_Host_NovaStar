@@ -15,8 +15,8 @@ android {
         // targetSdk 30 keeps the behaviour of Android 11 on the TB30 and avoids the
         // storage and background rules of later versions.
         targetSdk = 30
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.2.0"
     }
 
     buildTypes {

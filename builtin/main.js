@@ -189,26 +189,81 @@ function reportDeviceLog(level, message, details = {}, source = "player") {
 // probes the file on disk (existence, size, toURI, magic bytes) so the
 // CMS device log shows the real root cause of an image/video failure.
 // ============================================================
-const avPlayLastOpenUrlBySlot = {};
-
-// Pictures and video are loaded by address. A stored path such as
-// "downloads/tomorrowos/current/media/x.mp4" becomes the address the Android app
-// serves for that file (see AndroidPlatform.fileUri in platform-android.js).
-function toPlayableFileUri(localPath) {
-  return AndroidPlatform.fileUri(localPath);
+function getHost() {
+  return window.TomorrowOSHost || null;
 }
 
-function getPlatformVersionForDiag() {
+function getHostCapabilities() {
   try {
-    return AndroidPlatform.device.info().system || null;
+    return getHost()?.getCapabilities?.() || {};
   } catch (_) {
-    return null;
+    return {};
   }
+}
+
+function getHostInfoSafe() {
+  try {
+    return getHost()?.getInfo?.() || {};
+  } catch (_) {
+    return {};
+  }
+}
+
+const avPlayLastOpenUrlBySlot = {};
+let avPlaySingleLastOpenUrl = null;
+
+// AVPlay and <img> on Tizen 6.5 require an absolute file:// URI for local
+// content; a bare "/opt/usr/..." path yields PLAYER_ERROR_INVALID_URI. The
+// downloaded file name is sanitized (no spaces), so simple prefixing is safe.
+function getBuiltinFiles() {
+  return getHost()?.builtinFiles || null;
+}
+
+function toPlayableFileUri(localPath) {
+  const files = getBuiltinFiles();
+  if (typeof files?.toPlayableUri === "function") {
+    return files.toPlayableUri(localPath);
+  }
+  const value = String(localPath || "");
+  if (/^(file|https?|blob|data):/i.test(value)) return value;
+  if (value.startsWith("/")) return `file://${value}`;
+  return value;
+}
+
+function getTizenPlatformVersionForDiag() {
+  try {
+    const firmware = getHostInfoSafe().firmware;
+    const match = String(firmware || "").match(/(\d+\.\d+)/);
+    if (match) return match[1];
+  } catch (_) {}
+  return null;
+}
+
+function readMediaMagicHeaderHexForDiag(path, byteCount) {
+  const files = getBuiltinFiles();
+  if (typeof files?.readMagicHex !== "function") return Promise.resolve(null);
+  return files.readMagicHex(path, byteCount).catch(() => null);
+}
+
+async function resolveFileEntryForDiag(path) {
+  const files = getBuiltinFiles();
+  if (typeof files?.stat !== "function") {
+    throw new Error("Host builtinFiles.stat API not available");
+  }
+  const stat = await files.stat(path);
+  if (!stat?.exists) {
+    throw new Error(`Failed to resolve ${path}`);
+  }
+  return {
+    fullPath: stat.fullPath || path,
+    fileSize: stat.size,
+    isDirectory: stat.isDirectory,
+    toURI: () => stat.fileUrl || toPlayableFileUri(stat.fullPath || path)
+  };
 }
 
 async function collectMediaDiagnostics(playedUrl, type) {
   const value = String(playedUrl || "");
-  const localPath = AndroidPlatform.pathFromUri(value);
   const diagnostics = {
     type,
     playedUrl: value,
@@ -216,24 +271,39 @@ async function collectMediaDiagnostics(playedUrl, type) {
       ? "dataURL"
       : /^blob:/i.test(value)
       ? "blobURL"
-      : localPath
-      ? "localFile"
+      : /^file:/i.test(value)
+      ? "fileURL"
       : /^https?:/i.test(value)
       ? "httpURL"
       : "rawPath",
-    platformVersion: getPlatformVersionForDiag(),
+    tizenVersion: getTizenPlatformVersionForDiag(),
     fileResolved: false,
     fullPath: null,
-    fileSize: null
+    toURI: null,
+    fileSize: null,
+    magicHex: null
   };
 
-  if (!localPath) return diagnostics;
+  if (diagnostics.playedUrlKind === "httpURL" || diagnostics.playedUrlKind === "dataURL") {
+    return diagnostics;
+  }
 
-  diagnostics.fullPath = localPath;
+  const probePath = value.replace(/^file:\/\//i, "");
+
   try {
-    const stat = await AndroidPlatform.fs.stat(localPath);
-    diagnostics.fileResolved = stat.exists;
-    diagnostics.fileSize = stat.size;
+    const entry = await resolveFileEntryForDiag(probePath);
+    diagnostics.fileResolved = true;
+    diagnostics.fullPath = entry.fullPath || null;
+    diagnostics.fileSize = Number(entry.fileSize) || 0;
+    try {
+      diagnostics.toURI = typeof entry.toURI === "function" ? entry.toURI() : null;
+    } catch (_) {}
+    diagnostics.toURIMatchesPlayed =
+      diagnostics.toURI != null && diagnostics.toURI === value;
+    diagnostics.magicHex = await readMediaMagicHeaderHexForDiag(
+      diagnostics.fullPath || probePath,
+      16
+    );
   } catch (err) {
     diagnostics.resolveError = err?.message || String(err);
   }
@@ -918,14 +988,33 @@ function getLogicalDisplaySize() {
 }
 
 /**
- * Rotation of the native video layer, degrees (0 / 90 / 180 / 270).
+ * AVPlayer hardware rotation.
  *
- * The video layer sits in the same Android window as the web page, so it turns by
- * exactly what the page turns by. The Tizen AVPlay plane is outside the page and
- * needed its own rule; here there is only one.
+ * The AVPlay plane is composited BELOW the browser and is NOT re-rotated by the
+ * Tizen firmware when the system is set to portrait (unlike the DOM viewport,
+ * which is system-oriented). So — unlike the DOM (getEffectiveRotationDeg =
+ * app − system) — the video plane must rotate by the APP orientation ALONE to
+ * end up matching the images. In system landscape (system = 0) this is
+ * identical to the old app − system value, so that path is unchanged; it only
+ * fixes the system-portrait case.
  */
 function getEffectiveAvPlayRotation() {
-  return getEffectiveRotationDeg();
+  // AVPlay rotates the video plane opposite to the DOM transform convention.
+  const inv = (360 - getAppRotationDeg()) % 360;
+  return `PLAYER_DISPLAY_ROTATION_${inv}`;
+}
+
+/**
+ * Display rect for the AVPlay plane, in the panel's NATIVE (landscape)
+ * coordinate space. window.screen can report system-oriented dimensions
+ * (e.g. 1080×1920 in system portrait), which would squash the video on the
+ * native-landscape plane — so always feed AVPlay the landscape rect (wider
+ * side = width) and let setDisplayRotation orient the pixels.
+ */
+function getAvPlayDisplayRect() {
+  const sw = window.screen.width || 1920;
+  const sh = window.screen.height || 1080;
+  return { width: Math.max(sw, sh), height: Math.min(sw, sh) };
 }
 
 function applyViewportRotationClasses() {
@@ -1658,11 +1747,12 @@ function enterOrientationReselect() {
   showIntroUI();
 }
 
-// Keys need no registration on Android. A USB keyboard (or a remote on another
-// NovaStar model) sends ordinary key events to the page. F5 is the Red (A) key
-// and F6 is the Green key.
 function registerTvColorKeys() {
-  console.log("[TomorrowOS] keys: no registration needed on Android (F5 = Red, F6 = Green)");
+  const host = getHost();
+  if (typeof host?.onRemoteKey === "function") {
+    // Registers TV color and digit keys through the host without calling tizen.* directly.
+    host.onRemoteKey(() => {});
+  }
 }
 
 const HIDDEN_MENU_ZERO_PRESS_COUNT = 4;
@@ -1724,7 +1814,6 @@ function formatHiddenMenuUptime(sec) {
 function isAppSourceSetupKey(ev) {
   return (
     ev.keyCode === 404 ||
-    ev.keyCode === 117 ||
     ev.key === "ColorF1Green" ||
     ev.key === "MediaGreen" ||
     ev.code === "ColorF1Green"
@@ -2025,172 +2114,89 @@ const ORIENT_RELOAD_KEY = "tomorrowos.orientReload";
 const REBOOT_RESUME_KEY = "tomorrowos.rebootResume";
 const REPAIR_RESUME_KEY = "tomorrowos.repairResume";
 const REPAIR_RESUME_META_KEY = "tomorrowos.repairResumeMeta";
-const ON_OFF_TIMER_KEY = "tomorrowos.onOffTimer";
-const ON_OFF_TIMER_TICK_MS = 30 * 1000;
+const ON_OFF_TIMER_LEGACY_KEY = "tomorrowos.onOffTimer";
 const RESUME_MAX_AGE_MS = 60000;
 const RESUME_REBOOT_MAX_AGE_MS = 30 * 60 * 1000;
 const RESUME_REPAIR_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
-let onOffTimerTick = null;
-let lastAppliedPanelMute = null;
-
-function parseHhMmToMinutes(value) {
-  const match = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(String(value || "").trim());
-  if (!match) return null;
-  return Number(match[1]) * 60 + Number(match[2]);
-}
-
-function normalizeOnOffTimerLocal(input) {
-  if (!input || typeof input !== "object") return null;
-  const turnOnAt = String(input.turnOnAt || "").trim();
-  const turnOffAt = String(input.turnOffAt || "").trim();
-  if (parseHhMmToMinutes(turnOnAt) == null || parseHhMmToMinutes(turnOffAt) == null) {
-    return null;
-  }
-  if (turnOnAt === turnOffAt) return null;
-  return { turnOnAt, turnOffAt };
-}
-
-function loadOnOffTimer() {
+function migrateLegacyOnOffTimerToHost() {
+  const host = getHost();
+  if (typeof host?.setPowerSchedule !== "function") return;
   try {
-    const raw = localStorage.getItem(ON_OFF_TIMER_KEY);
-    if (!raw) return null;
+    const raw = localStorage.getItem(ON_OFF_TIMER_LEGACY_KEY);
+    if (!raw) return;
+    localStorage.removeItem(ON_OFF_TIMER_LEGACY_KEY);
     const parsed = JSON.parse(raw);
-    const normalized = normalizeOnOffTimerLocal(parsed);
-    // Drop legacy `enabled` from device storage (schedule = on/off times only).
-    if (
-      normalized &&
-      parsed &&
-      typeof parsed === "object" &&
-      Object.prototype.hasOwnProperty.call(parsed, "enabled")
-    ) {
-      try {
-        localStorage.setItem(ON_OFF_TIMER_KEY, JSON.stringify(normalized));
-      } catch (_) {}
+    const turnOnAt = String(parsed?.turnOnAt || "").trim();
+    const turnOffAt = String(parsed?.turnOffAt || "").trim();
+    if (turnOnAt && turnOffAt && turnOnAt !== turnOffAt) {
+      host.setPowerSchedule({ turnOnAt, turnOffAt });
     }
-    return normalized;
-  } catch (_) {
-    return null;
+  } catch (err) {
+    console.warn("[TomorrowOS][onOffTimer] legacy migration failed:", err);
   }
-}
-
-function persistOnOffTimer(timer) {
-  const normalized = normalizeOnOffTimerLocal(timer);
-  if (!normalized) {
-    try {
-      localStorage.removeItem(ON_OFF_TIMER_KEY);
-    } catch (_) {}
-    return null;
-  }
-  try {
-    localStorage.setItem(ON_OFF_TIMER_KEY, JSON.stringify(normalized));
-  } catch (_) {}
-  return normalized;
-}
-
-function setPanelMuteState(muted) {
-  // true = panel mute (screen black); false = unmute. Device stays powered / CMS-connected.
-  AndroidPlatform.device.setPanelMute(muted);
-  lastAppliedPanelMute = muted;
-}
-
-function shouldScreenBeOn(timer, now = new Date()) {
-  if (!timer) return true;
-  const onMinutes = parseHhMmToMinutes(timer.turnOnAt);
-  const offMinutes = parseHhMmToMinutes(timer.turnOffAt);
-  if (onMinutes == null || offMinutes == null) return true;
-  const nowMinutes = now.getHours() * 60 + now.getMinutes();
-  if (onMinutes < offMinutes) {
-    return nowMinutes >= onMinutes && nowMinutes < offMinutes;
-  }
-  // Overnight window (e.g. on 22:00, off 06:00).
-  return nowMinutes >= onMinutes || nowMinutes < offMinutes;
 }
 
 function applyOnOffTimerNow(reason) {
-  const timer = loadOnOffTimer();
-  if (!timer) {
-    // No schedule: always restore panel output (clear / reboot must not stay muted).
-    if (lastAppliedPanelMute === false) {
+  const host = getHost();
+  if (typeof host?.restorePowerSchedule !== "function") {
+    return { applied: false, muted: false, timer: null };
+  }
+  migrateLegacyOnOffTimerToHost();
+  try {
+    const result = host.restorePowerSchedule();
+    if (!result) {
       return { applied: false, muted: false, timer: null };
     }
-    try {
-      setPanelMuteState(false);
-      console.log(
-        "[TomorrowOS][onOffTimer] panel unmute (no timer)",
-        reason || ""
-      );
-      return { applied: true, muted: false, timer: null };
-    } catch (err) {
-      console.error("[TomorrowOS][onOffTimer] unmute failed:", err);
-      return {
-        applied: false,
-        muted: lastAppliedPanelMute === true,
-        timer: null,
-        error: err.message
-      };
-    }
-  }
-
-  const screenOn = shouldScreenBeOn(timer);
-  const muted = !screenOn;
-  if (lastAppliedPanelMute === muted) {
-    return { applied: false, muted, timer };
-  }
-  try {
-    setPanelMuteState(muted);
-    console.log(
-      "[TomorrowOS][onOffTimer] panel mute",
-      muted ? "ON" : "OFF",
-      timer.turnOnAt,
-      "→",
-      timer.turnOffAt,
-      reason || ""
-    );
-    return { applied: true, muted, timer };
+    return {
+      applied: true,
+      muted: Boolean(result.muted),
+      timer: result.onOffTimer || null
+    };
   } catch (err) {
-    console.error("[TomorrowOS][onOffTimer] setPanelMute failed:", err);
-    return { applied: false, muted, timer, error: err.message };
+    console.error("[TomorrowOS][onOffTimer] restorePowerSchedule failed:", reason || "", err);
+    return { applied: false, muted: false, timer: null, error: err.message };
   }
 }
 
 function ensureOnOffTimerScheduler() {
-  if (onOffTimerTick) return;
   applyOnOffTimerNow("scheduler-start");
-  onOffTimerTick = setInterval(() => {
-    applyOnOffTimerNow("tick");
-  }, ON_OFF_TIMER_TICK_MS);
 }
 
 function setOnOffTimerFromCms(timerInput) {
+  const host = getHost();
+  if (typeof host?.setPowerSchedule !== "function" || !getHostCapabilities().panelMute) {
+    throw new Error("Host setPowerSchedule not available");
+  }
+
+  try {
+    localStorage.removeItem(ON_OFF_TIMER_LEGACY_KEY);
+  } catch (_) {}
+
   const clearRequested =
     timerInput == null ||
     timerInput === false ||
     (typeof timerInput === "object" &&
       (timerInput.clear === true ||
-        (Object.keys(timerInput).length === 0)));
+        Object.keys(timerInput).length === 0));
 
   if (clearRequested) {
-    persistOnOffTimer(null);
-    const result = applyOnOffTimerNow("cms-clear");
+    const result = host.setPowerSchedule({ clear: true });
     return {
       onOffTimer: null,
-      muted: Boolean(result.muted),
-      applied: Boolean(result.applied),
+      muted: Boolean(result?.muted),
+      applied: true,
       message: "On/off timer cleared; panel unmuted"
     };
   }
 
-  const normalized = persistOnOffTimer(timerInput);
-  if (!normalized) {
-    throw new Error("Invalid on/off timer (turnOnAt/turnOffAt required, HH:mm, different)");
-  }
-  ensureOnOffTimerScheduler();
-  const result = applyOnOffTimerNow("cms-set");
+  const turnOnAt = String(timerInput?.turnOnAt || "").trim();
+  const turnOffAt = String(timerInput?.turnOffAt || "").trim();
+  const result = host.setPowerSchedule({ turnOnAt, turnOffAt });
   return {
-    onOffTimer: normalized,
-    muted: Boolean(result.muted),
-    applied: Boolean(result.applied),
+    onOffTimer: result?.onOffTimer || { turnOnAt, turnOffAt },
+    muted: Boolean(result?.muted),
+    applied: true,
     message: "On/off timer saved (panel mute schedule)"
   };
 }
@@ -2780,7 +2786,8 @@ const mediaCache = {
 };
 const inFlightCacheByKey = {};
 const inFlightWidgetByKey = {};
-/** Downloads run one at a time: the device has about 1 GB of memory. */
+const activeDownloads = {};
+/** Serialize tizen.download.start — concurrent starts throw Invalid argument on Tizen. */
 let downloadStartChain = Promise.resolve();
 
 /** Ordered full-playlist download queue (publish order + active-playlist priority). */
@@ -2798,7 +2805,7 @@ const playlistDownloadQueue = {
 
 function getDeviceSerialNumber() {
   try {
-    const sn = AndroidPlatform.device.info().serialNumber;
+    const sn = getHostInfoSafe().serialNumber;
     if (sn != null && String(sn).trim()) return String(sn).trim();
   } catch (_) {}
   return null;
@@ -2807,7 +2814,7 @@ function getDeviceSerialNumber() {
 const deviceId =
   getDeviceSerialNumber() ||
   localStorage.getItem("deviceId") ||
-  AndroidPlatform.device.info().deviceId ||
+  getHostInfoSafe().deviceId ||
   null;
 
 if (deviceId) localStorage.setItem("deviceId", deviceId);
@@ -2827,10 +2834,10 @@ const PLAYER_SESSION_BOOT_MS_KEY = "tomorrowos.playerSessionBootMs";
 
 function getPlayerBootUptimeSec() {
   try {
-    const uptimeSec = Number(AndroidPlatform.device.info().uptimeSec);
+    const uptimeSec = Number(getHostInfoSafe().uptimeSec);
     if (Number.isFinite(uptimeSec) && uptimeSec >= 0) return uptimeSec;
   } catch (err) {
-    console.warn("[TomorrowOS] device uptime failed:", err);
+    console.warn("[TomorrowOS] getDeviceUptime failed:", err);
   }
 
   let bootMs = Number(sessionStorage.getItem(PLAYER_SESSION_BOOT_MS_KEY));
@@ -2843,17 +2850,18 @@ function getPlayerBootUptimeSec() {
 
 function buildDeviceHandshake() {
   const info = getDeviceInfo();
-  // The pairing name stays the short model (for example "TB50"), as on Tizen.
-  let model = null;
-  try { model = AndroidPlatform.device.info().model || null; } catch { /* the name falls back */ }
+  const hostInfo = getHostInfoSafe();
+  const model = hostInfo.model || null;
   const serialNumber = info.serialNumber || getDeviceSerialNumber() || deviceId;
   const bootUptimeSec = getPlayerBootUptimeSec();
+  const platform = hostInfo.platform || "tizen";
+  const system = hostInfo.system || (platform === "android" ? "Android" : "Tizen");
 
   return {
-    platform: "android",
-    playerVersion: "1.0.0",
-    deviceName: model || "NovaStar",
-    system: info.system || "Android",
+    platform,
+    playerVersion: "1.2.0",
+    deviceName: model || (platform === "android" ? "Android Display" : "Samsung Display"),
+    system,
     serialNumber,
     bootUptimeSec,
     bootedAt: new Date(Date.now() - bootUptimeSec * 1000).toISOString()
@@ -3080,8 +3088,10 @@ function connect() {
     //reboot Device
     if (msg.type === "command" && msg.method === "device.power.reboot") {
       try {
-        if (AndroidPlatform.device.capabilities().reboot !== true) {
-          throw new Error("Reboot is not available on this device");
+        const host = getHost();
+
+        if (typeof host?.reboot !== "function" || !getHostCapabilities().reboot) {
+          throw new Error("Host reboot API not available");
         }
 
         socket.send(JSON.stringify({
@@ -3108,9 +3118,7 @@ function connect() {
         }
 
         setTimeout(() => {
-          AndroidPlatform.device.reboot().catch((err) => {
-            console.error("[TomorrowOS] reboot failed:", err);
-          });
+          host.reboot();
         }, 150);
     
 
@@ -3125,7 +3133,68 @@ function connect() {
       }
     }
 
-    // Firmware update is not part of the Android host. The CMS is told so, and,    // device.info.getCapabilities reports the command as unsupported.,    if (msg.type === "command" && msg.method === "device.firmware.update") {,      socket.send(JSON.stringify({,        type: "command.result",,        commandId: msg.commandId,,        method: msg.method,,        status: "failed",,        error: "Firmware update is not available on this device",      }));,    }
+    // Firmware update: the CMS picks the file for this model, the screen downloads it itself.
+    if (msg.type === "command" && msg.method === "device.firmware.update") {
+      try {
+        const host = getHost();
+        if (typeof host?.updateFirmware !== "function" || !getHostCapabilities().firmwareUpdate) {
+          throw new Error("Firmware update is not available on this device");
+        }
+        const input = msg.params && typeof msg.params === "object" ? msg.params : {};
+        const softwareId = String(input.softwareId ?? "0");
+        const fileName = String(input.fileName || "").trim();
+        const version = String(input.version || "").trim();
+        const url = String(input.url || "").trim();
+        const totalBytes = Number(input.totalBytes);
+        if (!fileName) throw new Error("Firmware update needs fileName");
+        if (!version) throw new Error("Firmware update needs version");
+        if (!/^https?:\/\//i.test(url)) throw new Error("Firmware update needs an http(s) url");
+        if (!Number.isFinite(totalBytes) || totalBytes <= 0) throw new Error("Firmware update needs totalBytes");
+
+        const sendFirmwareLog = (text) => {
+          try {
+            if (socket.readyState === WebSocket.OPEN) {
+              socket.send(JSON.stringify({
+                type: "device.log",
+                level: "info",
+                source: "player",
+                message: text,
+                timestamp: new Date().toISOString()
+              }));
+            }
+          } catch (_) {}
+        };
+        let lastFirmwareLogAt = 0;
+        host.updateFirmware(
+          { softwareId, fileName, version, url, totalBytes },
+          (progress) => {
+            const now = Date.now();
+            if (now - lastFirmwareLogAt < 5000) return;
+            lastFirmwareLogAt = now;
+            let text;
+            try { text = typeof progress === "string" ? progress : JSON.stringify(progress); } catch (_) { text = String(progress); }
+            sendFirmwareLog(`Firmware update progress: ${text}`);
+          }
+        );
+        sendFirmwareLog(`Firmware update started: ${version}`);
+
+        socket.send(JSON.stringify({
+          type: "command.result",
+          commandId: msg.commandId,
+          method: msg.method,
+          status: "accepted",
+          data: { message: "Firmware update started", started: true, softwareId, fileName, version, totalBytes }
+        }));
+      } catch (err) {
+        socket.send(JSON.stringify({
+          type: "command.result",
+          commandId: msg.commandId,
+          method: msg.method,
+          status: "failed",
+          error: err.message
+        }));
+      }
+    }
 
     if (msg.type === "command" && msg.method === "device.display.setOnOffTimer") {
       try {
@@ -3335,17 +3404,17 @@ function getHiddenDeviceMenuRows() {
     else cmsConnection = "Disconnected";
   }
 
-  let playerVersion = "1.0.0";
+  let playerVersion = "1.2.0";
   try {
     playerVersion = buildDeviceHandshake().playerVersion || playerVersion;
   } catch (_) {}
 
   return [
-    ["Device ID", info.deviceId],
+    ["DUID", info.deviceId],
     ["Serial number", info.serialNumber || getDeviceSerialNumber()],
     ["Model", info.model],
     ["Firmware", info.firmware],
-    ["Platform", info.system || "android"],
+    ["Platform", "tizen"],
     ["Player version", playerVersion],
     ["CMS endpoint", cmsEndpoint || getStoredCmsEndpoint()],
     ["CMS connection", cmsConnection],
@@ -3458,17 +3527,22 @@ window.onload = function () {
 
 function getDeviceInfo() {
   try {
-    const info = AndroidPlatform.device.info();
-    return {
-      online: navigator.onLine,
-      deviceId: info.deviceId || null,
-      model: info.realModel || info.model || null,
-      firmware: info.firmware || null,
-      serialNumber: info.serialNumber || null,
-      system: info.system || null
-    };
-  } catch (err) {
-    return {
+  const hostInfo = getHostInfoSafe();
+  return {
+    online: navigator.onLine,
+    deviceId: hostInfo.deviceId || null,
+    model: hostInfo.realModel || hostInfo.model || null,
+    firmware: hostInfo.firmware || null,
+    serialNumber: hostInfo.serialNumber || null,
+    orientation: (() => {
+      const saved = localStorage.getItem(ORIENTATION_KEY);
+      return saved === "landscape" || saved === "portrait-right" || saved === "portrait-left"
+        ? saved
+        : "landscape";
+    })(),
+  } }
+  catch(err){
+     return {
       model: null,
       firmware: null,
       error: err.message
@@ -3477,32 +3551,57 @@ function getDeviceInfo() {
 }
 
 function getDeviceCapabilities() {
-  let caps = {};
-  try { caps = AndroidPlatform.device.capabilities(); } catch (_) {}
-  const onAndroid = AndroidPlatform.device.isAndroidHost();
+  const caps = getHostCapabilities();
+  const hasHostPlatform = caps.platform === "tizen" || caps.platform === "android";
+
+  if (hasHostPlatform) {
+    return {
+      capabilities: {
+        "device.info.get": {
+          supported: true
+        },
+        "device.power.reboot": {
+          supported: caps.reboot === true
+        },
+        "device.content.setPolicy": {
+          supported: true
+        },
+        "device.content.clear": {
+          supported: true
+        },
+        "device.telemetry.captureScreen": {
+          supported: caps.captureScreen === true
+        },
+        "device.display.setOnOffTimer": {
+          supported: caps.panelMute === true
+        },
+        "device.firmware.update": {
+          supported: caps.firmwareUpdate === true
+        }
+      }
+    };
+  }
 
   return {
     capabilities: {
       "device.info.get": {
-        supported: onAndroid
+        supported: false
       },
       "device.power.reboot": {
-        supported: onAndroid && caps.reboot === true
+        supported: false
       },
       "device.content.setPolicy": {
-        supported: onAndroid
+        supported: false
       },
       "device.content.clear": {
-        supported: onAndroid
+        supported: false
       },
-      // Off the device the page can still draw a status picture.
       "device.telemetry.captureScreen": {
         supported: true
       },
       "device.display.setOnOffTimer": {
-        supported: onAndroid && caps.panelMute === true
+        supported: false
       },
-      // Firmware update is not part of this host.
       "device.firmware.update": {
         supported: false
       }
@@ -3511,6 +3610,8 @@ function getDeviceCapabilities() {
 }
 
 const SCREENSHOT_MAX_DIMENSION = 1280;
+const NATIVE_SCREENSHOT_DIR = "wgt-private-tmp";
+const NATIVE_SCREENSHOT_FILE = `${NATIVE_SCREENSHOT_DIR}/ScreenCapture.jpg`;
 
 function getScreenshotViewport() {
   const width = Math.max(
@@ -3616,30 +3717,35 @@ function captureStatusScreenshot(reason) {
   return encodeScreenshotCanvas(canvas, "status");
 }
 
-// The app copies the window with the video in it, so a screenshot shows the video.
-async function captureNativeAndroidScreen() {
-  const shot = await AndroidPlatform.device.captureScreen();
-  if (!shot?.dataBase64 || typeof shot.dataBase64 !== "string") {
-    throw new Error("Screenshot returned an empty file");
+async function captureNativeTizenScreen() {
+  const host = getHost();
+  if (typeof host?.captureScreen !== "function" || !getHostCapabilities().captureScreen) {
+    throw new Error("Host captureScreen API not available");
   }
+
+  const result = await host.captureScreen();
+  if (!result?.dataBase64 || typeof result.dataBase64 !== "string") {
+    throw new Error("Host captureScreen returned an empty file");
+  }
+
   return {
-    mimeType: shot.mimeType || "image/jpeg",
-    dataBase64: shot.dataBase64,
-    capturedAt: shot.capturedAt || new Date().toISOString(),
-    source: "android-pixelcopy"
+    mimeType: result.mimeType || "image/jpeg",
+    dataBase64: result.dataBase64,
+    capturedAt: result.capturedAt || new Date().toISOString(),
+    source: "tizen-captureScreen"
   };
 }
 
 async function captureDeviceScreenshot() {
   try {
-    return await captureNativeAndroidScreen();
+    return await captureNativeTizenScreen();
   } catch (err) {
     console.warn("[TomorrowOS][screenshot] native capture failed, using fallback:", err);
   }
 
   if (avPlayActive) {
     return captureStatusScreenshot(
-      "Video is playing, but the device screenshot failed, so the video frame cannot be shown."
+      "AVPlay video is playing. Native AVPlay frame capture is not available in the Tizen web runtime."
     );
   }
 
@@ -3711,6 +3817,7 @@ function clearPlaybackTimers() {
     clearTimeout(playerState.contentTimer);
     playerState.contentTimer = null;
   }
+  playerState.pendingAdvance = null;
 }
 
 function clearPolicySchedulerTimer() {
@@ -3761,9 +3868,6 @@ function clearVisibleContentLayers() {
   playerState.activeVideoLocalPath = null;
   playerState.prefetchedImageItem = null;
   playerState.prefetchedImageTask = null;
-  if (hasAvPlayStore()) {
-    avPlayDual.context = null;
-  }
 }
 
 function clearPrefetchedImage() {
@@ -4590,7 +4694,30 @@ function stopPlaylistTimingForHandoff() {
   playerState.pendingVideoRemount = false;
 }
 
-async function switchPlaylistWithContentHandoff(active, startIndex, initialSeekMs) {
+async function switchPlaylistWithContentHandoff(active, startIndex, initialSeekMs, applyGen) {
+  setPlaylistDownloadPriority(active.key);
+
+  // Pre-download the first playable video/image of the incoming playlist while
+  // the current playlist keeps looping normally (important on native players
+  // like ExoPlayer that do not auto-loop once timers/callbacks are cleared).
+  const nextItems = getPlayableItems(active.playlist);
+  const firstItem = nextItems.length
+    ? nextItems[((startIndex % nextItems.length) + nextItems.length) % nextItems.length]
+    : null;
+  const firstUrl = typeof firstItem === "string" ? firstItem : firstItem?.url;
+  const firstType = firstUrl ? getContentType(String(firstUrl).trim(), firstItem?.type) : null;
+  if (firstItem && (firstType === "video" || firstType === "image")) {
+    try {
+      await ensureContentCached(firstItem, { silent: true });
+    } catch (_) {
+      // Let playPlaylistSequence surface the error normally if caching fails.
+    }
+  }
+
+  // A newer policy may have arrived or content may have been cleared while downloading.
+  if (applyGen != null && applyGen !== policyApplyGeneration) return;
+  if (!playerState.policy) return;
+
   savePlaylistHandoffResume();
   stopPlaylistTimingForHandoff();
   playerState.activePlaylist = active.playlist;
@@ -4704,7 +4831,7 @@ async function syncPolicyPlayback(options = {}) {
     }
     try {
       if (canHandoff) {
-        await switchPlaylistWithContentHandoff(active, startIndex, initialSeekMs);
+        await switchPlaylistWithContentHandoff(active, startIndex, initialSeekMs, applyGen);
       } else {
         stopPlayback();
         playerState.activePlaylist = active.playlist;
@@ -4757,15 +4884,18 @@ async function teardownVideoPlaybackForRemount() {
 async function replayVideoInPlace(localPath, seekMs = 0) {
   if (!localPath || !playerState.playlistPlaybackActive) return false;
 
-  if (hasAvPlayStore() && avPlayDual.enabled) {
+  if (avPlayActive && hasAvPlayer()) {
     try {
-      const player = avPlayDual.players[avPlayDual.activeSlot];
-      if (seekMs > 0) player.seekTo(seekMs);
-      else player.seekTo(0);
-      player.play();
+      const playUri = toPlayableFileUri(localPath);
+      avPlayPlayingUrl = playUri;
+      await getHost().play({
+        url: playUri,
+        seekMs: Math.max(0, Number(seekMs) || 0),
+        rotationDeg: getAppRotationDeg()
+      });
       return true;
     } catch (err) {
-      console.warn("[TomorrowOS][video] AVPlay dual in-place replay failed:", err);
+      console.warn("[TomorrowOS][video] Host AVPlay in-place replay failed:", err);
     }
   }
 
@@ -4798,11 +4928,6 @@ function schedulePlaylistAdvance(playlist, fromIndex, durationMs, initialSeekMs 
   const currentType = getContentType(currentItem?.url, currentItem?.type);
   const nextType = getContentType(nextItem?.url, nextItem?.type);
   const isVideoToVideo = currentType === "video" && nextType === "video";
-  if (currentType === "video" && hasAvPlayStore()) {
-    // Dual AVPlay advances on onstreamcompleted (all handoffs, not only video→video).
-    clearPlaybackTimers();
-    return;
-  }
   const advanceLeadMs = isVideoToVideo ? VIDEO_TO_VIDEO_LEAD_MS : 0;
   const remainingMs = Math.max(1000, durationMs - (initialSeekMs || 0) - advanceLeadMs);
   clearPlaybackTimers();
@@ -4811,14 +4936,29 @@ function schedulePlaylistAdvance(playlist, fromIndex, durationMs, initialSeekMs 
   const invokeAdvance = () => {
     if (invoked) return;
     invoked = true;
+    if (playerState.pendingAdvance === invokeAdvance) playerState.pendingAdvance = null;
     clearPlaybackTimers();
     void advancePlaylistAfterItem(playlist, fromIndex);
   };
 
+  playerState.pendingAdvance = currentType === "video" ? invokeAdvance : null;
   playerState.contentTimer = setTimeout(invokeAdvance, remainingMs);
 }
 
+/**
+ * Each call to playPlaylistSequence gets a new generation number. A call that is
+ * still waiting (for example on a download) when a newer call starts is stale,
+ * and must not mount video or show the static page.
+ */
+let playbackSequenceGen = 0;
+
+/** Errors that mean "another clip replaced this one" or "playback was stopped on purpose". */
+function isSupersededPlaybackError(err) {
+  return /Replaced by another clip|Playback was stopped/i.test(String(err?.message || err || ""));
+}
+
 async function playPlaylistSequence(playlist, startIndex, initialSeekMs = 0, options = {}) {
+  const myGen = ++playbackSequenceGen;
   playerState.playlistPlaybackActive = true;
   const latestPlaylist = resolveLatestActivePlaylist(playlist);
   ensureActivePlaylistContext(latestPlaylist);
@@ -4848,6 +4988,8 @@ async function playPlaylistSequence(playlist, startIndex, initialSeekMs = 0, opt
       startPlaylistImageDecodeWarmup(latestPlaylist);
     }
 
+    if (myGen !== playbackSequenceGen) return; // a newer playback owns the screen
+
     const playback = await showContent(item, {
       playlistId: latestPlaylist.id || "unnamed",
       index: safeIndex,
@@ -4858,6 +5000,10 @@ async function playPlaylistSequence(playlist, startIndex, initialSeekMs = 0, opt
       nextType,
       seamlessSwitch: options.seamlessSwitch === true
     });
+
+    // The download may have finished after a newer playback started. Do not
+    // schedule the next item from a stale call.
+    if (myGen !== playbackSequenceGen) return;
 
     const durationMs = getContentDurationMs(item, playback);
     playerState.currentItemIndex = safeIndex;
@@ -4876,6 +5022,16 @@ async function playPlaylistSequence(playlist, startIndex, initialSeekMs = 0, opt
 
     schedulePlaylistAdvance(latestPlaylist, safeIndex, durationMs, initialSeekMs || 0);
   } catch (err) {
+    // A replaced or stopped clip is not a broken file: someone else owns the
+    // screen now, so do not fall back to the static page.
+    if (myGen !== playbackSequenceGen || isSupersededPlaybackError(err)) {
+      console.warn("[TomorrowOS][video] superseded playback ignored", {
+        playlistId: playlist?.id || "unnamed",
+        requestedIndex: startIndex,
+        err: err?.message || String(err)
+      });
+      return;
+    }
     console.error("[TomorrowOS][video] playPlaylistSequence failed", {
       playlistId: playlist?.id || "unnamed",
       requestedIndex: startIndex,
@@ -4895,9 +5051,13 @@ async function playPlaylistSequence(playlist, startIndex, initialSeekMs = 0, opt
     setDebug(`Playlist item failed: ${err.message}`);
     await showBrandFallback();
   } finally {
-    clearOrientReloadPending();
-    clearRebootResumePending();
-    clearRepairResumePending();
+    // Only the newest call may clear the resume flags; a stale call must not
+    // clear the flags the newer playback still needs.
+    if (myGen === playbackSequenceGen) {
+      clearOrientReloadPending();
+      clearRebootResumePending();
+      clearRepairResumePending();
+    }
   }
 }
 
@@ -5151,113 +5311,46 @@ function mountImageInLayer(layerEl, url, options = {}) {
 }
 
 // ============================================================
-// Native video (Android 11)
+// Tizen AVPlayer integration (only used in rotated orientations
+// where HTML <video> hardware plane can't be rotated by CSS).
+// AVPlayer has a dedicated setDisplayRotation API that rotates
+// the actual video pixels — the canonical Tizen approach.
 //
-// Video is drawn by the app on two texture views under this transparent page.
-// The page keeps the Tizen AVPlay shape: two player slots, ping-pong on
-// onstreamcompleted, and setVideoStillMode to keep the last frame on screen
-// while the next clip starts. The players are the small objects from
-// platform-android.js; they start clips through the host (host.play), and the
-// app swaps the two views when the new clip has drawn its first frame.
-// If the app has no player (a browser), video falls back to an HTML <video>.
+// Seamless video→video uses avplaystore dual players + setVideoStillMode
+// (same technique as SeamlessAVPlayTest): ping-pong on onstreamcompleted.
+// Hardware video through window.TomorrowOSHost. The host rotates the video
+// plane and handles dual-player handoff on Tizen.
 // ============================================================
-// How long a mount waits for the first frame before it carries on without it.
-const AVPLAY_FIRST_FRAME_WAIT_MS = 4000;
 let avPlayActive = false;
-let avPlayStreamAdvanceLock = false;
+let avPlayPlayingUrl = null;
+let avPlayEventsAttached = false;
 
-const avPlayDual = {
-  enabled: false,
-  players: [null, null],
-  activeSlot: 0,
-  context: null
-};
-
-function hasAvPlayStore() {
-  try {
-    return AndroidPlatform.avplay.available();
-  } catch (_) {
-    return false;
-  }
+function hasAvPlayer() {
+  return getHostCapabilities().playback === true && typeof getHost()?.play === "function";
 }
 
-function ensureAvPlayDualPlayers() {
-  if (!hasAvPlayStore()) return;
-  if (!avPlayDual.players[0]) {
-    avPlayDual.players[0] = AndroidPlatform.avplay.getPlayer();
-  }
-  if (!avPlayDual.players[1]) {
-    avPlayDual.players[1] = AndroidPlatform.avplay.getPlayer();
-  }
-}
-
-function applyAvPlayDualDisplaySettings(player) {
-  try {
-    player.setDisplayRotation(getEffectiveAvPlayRotation());
-  } catch (_) {}
-}
-
-function stopAvPlayDualPlayers(options = {}) {
-  if (!hasAvPlayStore()) return;
-  ensureAvPlayDualPlayers();
-  for (let slot = 0; slot < 2; slot += 1) {
-    const player = avPlayDual.players[slot];
-    if (!player) continue;
-    try {
-      if (options.stillModeOnSlot === slot) {
-        player.setVideoStillMode("true");
-      } else {
-        try { player.setVideoStillMode("false"); } catch (_) {}
-      }
-    } catch (_) {}
-    try { player.stop(); } catch (_) {}
-  }
-  avPlayDual.enabled = false;
-  avPlayDual.context = null;
-  avPlayActive = false;
-}
-
-function makeAvPlayDualListener(slot) {
-  return {
-    onbufferingstart: () => {},
-    onbufferingprogress: () => {},
-    onbufferingcomplete: () => {},
-    oncurrentplaytime: () => {},
-    onstreamcompleted: () => {
-      console.log("[TomorrowOS][avplay-dual] stream completed slot", slot);
-      void handleAvPlayStreamCompleted(slot);
-    },
-    onevent: () => {},
-    onerror: (err) => {
-      console.error("[TomorrowOS][avplay-dual] listener onerror", {
-        slot,
-        err: err || "unknown"
+function attachAvPlayEvents() {
+  if (avPlayEventsAttached) return;
+  const host = getHost();
+  if (typeof host?.onPlayback !== "function") return;
+  avPlayEventsAttached = true;
+  host.onPlayback((data) => {
+    if (!data || data.url !== avPlayPlayingUrl) return;
+    if (data.type === "ended") {
+      const advance = playerState.pendingAdvance;
+      if (avPlayActive && typeof advance === "function") advance();
+      return;
+    }
+    if (data.type === "error") {
+      console.error("[TomorrowOS][avplay] host playback error", data);
+      logMediaFailureDiagnostics("AVPlay playback error", data.url, "video", {
+        err: data.message || "unknown"
       });
-      logMediaFailureDiagnostics(
-        "AVPlay dual listener onerror",
-        avPlayLastOpenUrlBySlot[slot],
-        "video",
-        { slot, err: err || "unknown" }
-      );
-      stopAvPlayDualPlayers();
       releaseAvPlayVisual();
+      avPlayPlayingUrl = null;
       void showBrandFallback();
-    },
-    ondrmevent: () => {}
-  };
-}
-
-function makeAvPlayNoopListener() {
-  return {
-    onbufferingstart: () => {},
-    onbufferingprogress: () => {},
-    onbufferingcomplete: () => {},
-    oncurrentplaytime: () => {},
-    onstreamcompleted: () => {},
-    onevent: () => {},
-    onerror: () => {},
-    ondrmevent: () => {}
-  };
+    }
+  });
 }
 
 function prefetchSeamlessNextVideoItem(playlist, loopItems, currentIndex) {
@@ -5269,337 +5362,10 @@ function prefetchSeamlessNextVideoItem(playlist, loopItems, currentIndex) {
   }
 }
 
-async function seamlessSwitchAvPlayDual(targetSlot, url, contextPatch) {
-  const completedSlot = 1 - targetSlot;
-  const completedPlayer = avPlayDual.players[completedSlot];
-  const targetPlayer = avPlayDual.players[targetSlot];
-  const orient = getSavedOrientation();
-  const layerEl = contextPatch.layerEl || avPlayDual.context?.layerEl;
-
-  try { completedPlayer.setVideoStillMode("true"); } catch (_) {}
-  try { completedPlayer.stop(); } catch (_) {}
-
-  const targetUri = toPlayableFileUri(url);
-  avPlayLastOpenUrlBySlot[targetSlot] = targetUri;
-  targetPlayer.open(targetUri);
-  targetPlayer.setListener(makeAvPlayDualListener(targetSlot));
-  applyAvPlayDualDisplaySettings(targetPlayer, orient);
-
-  await new Promise((resolve, reject) => {
-    const onPrepared = () => {
-      try {
-        targetPlayer.setVideoStillMode("false");
-        targetPlayer.play();
-        resolve();
-      } catch (err) {
-        reject(err);
-      }
-    };
-    if (typeof targetPlayer.prepareAsync === "function") {
-      targetPlayer.prepareAsync(onPrepared, (err) => {
-        logMediaFailureDiagnostics(
-          "AVPlay dual prepare failed",
-          avPlayLastOpenUrlBySlot[targetSlot],
-          "video",
-          { slot: targetSlot, phase: "seamlessSwitch", err: err || "unknown" }
-        );
-        reject(new Error("AVPlay dual prepare failed: " + (err || "unknown")));
-      });
-    } else {
-      try {
-        targetPlayer.prepare();
-        onPrepared();
-      } catch (err) {
-        reject(err);
-      }
-    }
-  });
-
-  avPlayDual.activeSlot = targetSlot;
-  avPlayDual.context = {
-    ...(avPlayDual.context || {}),
-    ...contextPatch
-  };
-  avPlayActive = true;
-  playerState.currentItemIndex = contextPatch.currentIndex;
-  playerState.activeVideoLocalPath = url;
-  playerState.currentItemStartedAt = Date.now();
-
-  const loopItems = getCurrentLoopItems(contextPatch.playlist);
-  const item = loopItems[contextPatch.currentIndex];
-  playerState.currentItemDurationMs = getContentDurationMs(item, { type: "video" });
-
-  if (layerEl) {
-    const marker = document.createElement("div");
-    marker.dataset.avplay = "1";
-    marker.style.width = "100%";
-    marker.style.height = "100%";
-    marker.style.background = "transparent";
-    playerState.activeElement = marker;
-  }
-
-  prefetchSeamlessNextVideoItem(
-    contextPatch.playlist,
-    loopItems,
-    contextPatch.currentIndex
-  );
-}
-
-async function handleAvPlayStreamCompleted(completedSlot) {
-  if (avPlayStreamAdvanceLock) return;
-  if (!playerState.playlistPlaybackActive || !avPlayDual.enabled || !avPlayDual.context) {
-    return;
-  }
-
-  avPlayStreamAdvanceLock = true;
-  try {
-    const ctx = avPlayDual.context;
-    const fromIndex = ctx.currentIndex;
-    const latestPlaylist = resolveLatestActivePlaylist(ctx.playlist);
-    const loopItems = getCurrentLoopItems(latestPlaylist);
-    if (!loopItems.length) {
-      stopAvPlayDualPlayers({ stillModeOnSlot: completedSlot });
-      await showBrandFallback();
-      return;
-    }
-
-    const atLastInLoop = fromIndex >= loopItems.length - 1;
-    const frozenBeforeRefresh = loopItems;
-
-    if (atLastInLoop) {
-      if (hasPlaylistCompositionChanged(frozenBeforeRefresh, latestPlaylist)) {
-        stopAvPlayDualPlayers({ stillModeOnSlot: completedSlot });
-        await advancePlaylistAfterItem(latestPlaylist, fromIndex);
-        return;
-      }
-      playerState.playlistLoopItems = getPlayableItems(latestPlaylist).slice();
-    }
-
-    const refreshedLoopItems = getCurrentLoopItems(latestPlaylist);
-    const nextIndex = atLastInLoop ? 0 : fromIndex + 1;
-    const nextItem = refreshedLoopItems[nextIndex];
-    if (!nextItem) {
-      stopAvPlayDualPlayers({ stillModeOnSlot: completedSlot });
-      await showBrandFallback();
-      return;
-    }
-
-    const nextType = getContentType(nextItem?.url, nextItem?.type);
-    if (nextType !== "video") {
-      if (nextType === "image") {
-        await playPlaylistSequence(latestPlaylist, nextIndex, 0);
-        return;
-      }
-      clearPrefetchedImage();
-      stopAvPlayDualPlayers({ stillModeOnSlot: completedSlot });
-      await advancePlaylistAfterItem(latestPlaylist, fromIndex);
-      return;
-    }
-
-    if (
-      atLastInLoop &&
-      canUseSingleVideoInPlaceLoop(frozenBeforeRefresh, latestPlaylist)
-    ) {
-      const cache = await ensureContentCached(refreshedLoopItems[0], { silent: true });
-      if (!cache.localPath) {
-        throw new Error("Video cache path not available");
-      }
-      const targetSlot = 1 - completedSlot;
-      await seamlessSwitchAvPlayDual(targetSlot, cache.localPath, {
-        playlist: latestPlaylist,
-        currentIndex: 0,
-        layerEl: ctx.layerEl,
-        total: refreshedLoopItems.length
-      });
-      return;
-    }
-
-    const cache = await ensureContentCached(nextItem, { silent: true });
-    if (!cache.localPath) {
-      throw new Error("Video cache path not available");
-    }
-    const targetSlot = 1 - completedSlot;
-    await seamlessSwitchAvPlayDual(targetSlot, cache.localPath, {
-      playlist: latestPlaylist,
-      currentIndex: nextIndex,
-      layerEl: ctx.layerEl,
-      total: refreshedLoopItems.length
-    });
-  } catch (err) {
-    console.error("[TomorrowOS][avplay-dual] stream advance failed", {
-      err: err?.message || String(err)
-    });
-    reportDeviceLog("error", "AVPlay dual stream advance failed", {
-      err: err?.message || String(err)
-    }, "avplay");
-    stopAvPlayDualPlayers({ stillModeOnSlot: completedSlot });
-    setDebug(`Playlist item failed: ${err.message}`);
-    await showBrandFallback();
-  } finally {
-    avPlayStreamAdvanceLock = false;
-  }
-}
-
-async function mountAvPlayDualVideo(layerEl, url, orient, options = {}) {
-  ensureAvPlayDualPlayers();
-  const seamlessSwitch = options.seamlessSwitch === true && avPlayDual.enabled;
-  const previousSlot = seamlessSwitch ? avPlayDual.activeSlot : 1;
-  const slot = seamlessSwitch ? (1 - previousSlot) : 0;
-  const player = avPlayDual.players[slot];
-  const otherPlayer = avPlayDual.players[previousSlot];
-
-  if (seamlessSwitch) {
-    try { otherPlayer.setListener(makeAvPlayNoopListener()); } catch (_) {}
-    try { otherPlayer.setVideoStillMode("true"); } catch (_) {}
-  } else {
-    avPlayDual.activeSlot = slot;
-    try { otherPlayer.setVideoStillMode("false"); } catch (_) {}
-    try { otherPlayer.stop(); } catch (_) {}
-  }
-
-  const seekMs = Math.max(0, Number(options.seekMs) || 0);
-
-  return new Promise((resolve, reject) => {
-    let resolved = false;
-    let marker = null;
-    let firstFrameTimer = null;
-
-    const resolveOnce = (val) => {
-      if (resolved) return;
-      resolved = true;
-      if (firstFrameTimer) {
-        clearTimeout(firstFrameTimer);
-        firstFrameTimer = null;
-      }
-      resolve(val);
-    };
-    const rejectOnce = (err) => {
-      if (resolved) return;
-      resolved = true;
-      if (firstFrameTimer) {
-        clearTimeout(firstFrameTimer);
-        firstFrameTimer = null;
-      }
-      reject(err);
-    };
-
-    let stoppedPrevious = false;
-    const stopPreviousAfterTargetStarts = () => {
-      if (!seamlessSwitch || stoppedPrevious) return;
-      stoppedPrevious = true;
-      try { otherPlayer.stop(); } catch (_) {}
-    };
-
-    const listener = {
-      ...makeAvPlayDualListener(slot),
-      oncurrentplaytime: () => {
-        stopPreviousAfterTargetStarts();
-        resolveOnce(marker);
-      },
-      onerror: (err) => {
-        // A clip that cannot start fails the mount. A clip that fails while it is
-        // playing goes to the normal error handling.
-        if (resolved) {
-          makeAvPlayDualListener(slot).onerror(err);
-          return;
-        }
-        logMediaFailureDiagnostics(
-          "Video start failed",
-          avPlayLastOpenUrlBySlot[slot],
-          "video",
-          { slot, phase: "mount", seamlessSwitch, err: err || "unknown" }
-        );
-        if (!seamlessSwitch) {
-          stopAvPlayDualPlayers();
-          releaseAvPlayVisual();
-        } else {
-          try { player.stop(); } catch (_) {}
-        }
-        rejectOnce(new Error("Video start failed: " + (err || "unknown")));
-      }
-    };
-
-    try {
-      ensureAvPlayObject();
-      setAvPlayShowing(true);
-      avPlayDual.enabled = true;
-
-      const playUri = toPlayableFileUri(url);
-      avPlayLastOpenUrlBySlot[slot] = playUri;
-      player.open(playUri);
-      player.setListener(listener);
-      applyAvPlayDualDisplaySettings(player, orient);
-
-      const onPrepared = () => {
-        try {
-          if (seekMs > 0) {
-            try { player.seekTo(seekMs); } catch (_) {}
-          }
-          player.setVideoStillMode("false");
-          player.play();
-          avPlayDual.activeSlot = slot;
-          avPlayActive = true;
-          marker = document.createElement("div");
-          marker.dataset.avplay = "1";
-          marker.style.width = "100%";
-          marker.style.height = "100%";
-          marker.style.background = "transparent";
-          layerEl.appendChild(marker);
-          firstFrameTimer = setTimeout(() => {
-            console.warn("[TomorrowOS][avplay-dual] first frame timeout, proceeding");
-            stopPreviousAfterTargetStarts();
-            resolveOnce(marker);
-          }, AVPLAY_FIRST_FRAME_WAIT_MS);
-        } catch (err) {
-          if (!seamlessSwitch) {
-            stopAvPlayDualPlayers();
-            releaseAvPlayVisual();
-          } else {
-            try { player.stop(); } catch (_) {}
-          }
-          rejectOnce(err);
-        }
-      };
-
-      if (typeof player.prepareAsync === "function") {
-        player.prepareAsync(
-          onPrepared,
-          (err) => {
-            logMediaFailureDiagnostics(
-              "AVPlay dual prepare failed",
-              avPlayLastOpenUrlBySlot[slot],
-              "video",
-              { slot, phase: "mount", seamlessSwitch, err: err || "unknown" }
-            );
-            if (!seamlessSwitch) {
-              stopAvPlayDualPlayers();
-              releaseAvPlayVisual();
-            } else {
-              try { player.stop(); } catch (_) {}
-            }
-            rejectOnce(new Error("AVPlay dual prepare failed: " + (err || "unknown")));
-          }
-        );
-      } else {
-        player.prepare();
-        onPrepared();
-      }
-    } catch (err) {
-      if (!seamlessSwitch) {
-        stopAvPlayDualPlayers();
-        releaseAvPlayVisual();
-      } else {
-        try { player.stop(); } catch (_) {}
-      }
-      reject(err);
-    }
-  });
-}
-
 function getAvPlayStateSafe() {
-  if (!hasAvPlayStore()) return "unavailable";
+  if (!hasAvPlayer()) return "unavailable";
   try {
-    return avPlayDual.players[avPlayDual.activeSlot]?.getState() || "NONE";
+    return getHost()?.getPlaybackState?.()?.state || (avPlayActive ? "PLAYING" : "IDLE");
   } catch (err) {
     return `state_error:${err?.message || "unknown"}`;
   }
@@ -5612,33 +5378,24 @@ function isSingleImagePlaylist(playlist) {
   return getContentType(item?.url, item?.type) === "image";
 }
 
-// No video object is needed: the app draws the video under the transparent page.
-function ensureAvPlayObject() {
-  return null;
-}
-
-function hideAvPlayObject() {}
-
 function setAvPlayShowing(showing) {
-  if (showing) {
-    document.documentElement.classList.add("avplay-active");
-  } else {
-    document.documentElement.classList.remove("avplay-active");
-  }
+  avPlayActive = !!showing;
+  document.documentElement.classList.toggle("avplay-active", avPlayActive);
 }
 
-/** Sync: opaque HTML stack + hide AVPlay object (hardware may still be stopping). */
 function releaseAvPlayVisual() {
   if (!avPlayActive) return;
   avPlayActive = false;
   setAvPlayShowing(false);
-  hideAvPlayObject();
 }
 
-function holdAvPlayStillFrameForHtmlHandoff() {
-  if (!hasAvPlayStore() || !avPlayDual.enabled) return;
-  const player = avPlayDual.players[avPlayDual.activeSlot];
-  try { player?.setVideoStillMode("true"); } catch (_) {}
+function stopShellVideo() {
+  avPlayPlayingUrl = null;
+  try {
+    getHost()?.stop?.();
+  } catch (err) {
+    console.warn("[TomorrowOS][avplay] host stop failed:", err);
+  }
 }
 
 async function waitForHtmlHandoffPaint() {
@@ -5651,34 +5408,71 @@ async function waitForHtmlHandoffPaint() {
 }
 
 async function stopAvPlayAfterHtmlHandoff() {
-  holdAvPlayStillFrameForHtmlHandoff();
   await waitForHtmlHandoffPaint();
   stopAvPlayIfActive();
 }
 
 function stopAvPlayIfActive() {
-  if (hasAvPlayStore() && (avPlayDual.enabled || avPlayDual.players[0] || avPlayDual.players[1])) {
-    stopAvPlayDualPlayers();
-    releaseAvPlayVisual();
-    return;
-  }
-  if (avPlayActive) releaseAvPlayVisual();
+  if (!avPlayActive) return;
+  releaseAvPlayVisual();
+  stopShellVideo();
 }
 
-// Unconditional teardown, used at page startup and when a clip fails. The app's
-// player survives a page reload, so the page cannot rely on its own flags to know
-// whether a clip is still playing.
 function forceResetAvPlay(options = {}) {
   const preserveVisual = options.preserveVisual === true;
-  if (hasAvPlayStore()) {
-    stopAvPlayDualPlayers();
-    AndroidPlatform.avplay.stopAll();
-  }
+  if (hasAvPlayer()) stopShellVideo();
   avPlayActive = false;
-  if (!preserveVisual) {
-    hideAvPlayObject();
-    setAvPlayShowing(false);
+  if (!preserveVisual) setAvPlayShowing(false);
+}
+
+async function mountAvPlayVideo(layerEl, url, orient, options = {}) {
+  const afterOrientReload = peekOrientReloadPending();
+  const afterReboot = peekRebootResumePending();
+  const skipSeek = afterOrientReload || afterReboot;
+  const seekMs = skipSeek ? 0 : Math.max(0, Number(options.seekMs) || 0);
+
+  attachAvPlayEvents();
+  console.log("[TomorrowOS][avplay] TomorrowOSHost.play", { url, orient, seekMs });
+
+  const playUri = toPlayableFileUri(url);
+  avPlaySingleLastOpenUrl = playUri;
+  avPlayPlayingUrl = playUri;
+  setAvPlayShowing(true);
+
+  try {
+    await getHost().play({
+      url: playUri,
+      seekMs,
+      rotationDeg: getAppRotationDeg()
+    });
+  } catch (err) {
+    console.error("[TomorrowOS][avplay] TomorrowOSHost.play failed", {
+      url,
+      orient,
+      seekMs,
+      err: err?.message || String(err)
+    });
+    logMediaFailureDiagnostics("AVPlay play failed", playUri, "video", {
+      orient,
+      seekMs,
+      err: err?.message || String(err)
+    });
+    avPlayPlayingUrl = null;
+    avPlayActive = true;
+    releaseAvPlayVisual();
+    throw err;
   }
+
+  avPlayActive = true;
+  clearOrientReloadPending();
+  clearRebootResumePending();
+  const marker = document.createElement("div");
+  marker.dataset.avplay = "1";
+  marker.style.width = "100%";
+  marker.style.height = "100%";
+  marker.style.background = "transparent";
+  layerEl.appendChild(marker);
+  return marker;
 }
 
 function mountVideoInLayer(layerEl, url, options = {}) {
@@ -5686,8 +5480,30 @@ function mountVideoInLayer(layerEl, url, options = {}) {
     return Promise.reject(new Error("Video layer element is not available"));
   }
   const orient = getSavedOrientation();
-  if (hasAvPlayStore()) {
-    return mountAvPlayDualVideo(layerEl, url, orient, options);
+  if (hasAvPlayer()) {
+    const attempt = Number(options?.avRetryAttempt) || 0;
+    const avOptions = { ...options, isRemount: options.isRemount || playerState.pendingVideoRemount };
+    return mountAvPlayVideo(layerEl, url, orient, avOptions).catch(async (err) => {
+      // Replaced or stopped on purpose: the clip itself is fine. Retrying would
+      // call the global stop and kill the clip that replaced it.
+      if (isSupersededPlaybackError(err)) throw err;
+      if (attempt >= 1) throw err;
+      console.warn("[TomorrowOS][avplay] portrait mount failed, retrying once", {
+        url,
+        orient,
+        attempt,
+        avState: getAvPlayStateSafe(),
+        err: err?.message || String(err)
+      });
+      forceResetAvPlay();
+      await delayMs(650);
+      return mountAvPlayVideo(layerEl, url, orient, {
+        ...avOptions,
+        seekMs: 0,
+        isRemount: true,
+        avRetryAttempt: attempt + 1
+      });
+    });
   }
   return mountHtmlVideoInLayer(layerEl, url, options);
 }
@@ -5781,7 +5597,9 @@ function mountIframeInLayer(layerEl, url, options = {}) {
   if (!layerEl) {
     return Promise.reject(new Error("Widget layer element is not available"));
   }
-  stopAvPlayIfActive();
+  if (options.stopAvPlay !== false) {
+    stopAvPlayIfActive();
+  }
   return new Promise((resolve) => {
     const iframe = document.createElement("iframe");
     iframe.src = url;
@@ -5799,7 +5617,11 @@ function mountIframeInLayer(layerEl, url, options = {}) {
       resolve(iframe);
     };
 
-    iframe.addEventListener("load", finish);
+    iframe.addEventListener("load", () => {
+      requestAnimationFrame(() => {
+        requestAnimationFrame(finish);
+      });
+    });
     layerEl.appendChild(iframe);
     setTimeout(finish, 800);
   });
@@ -5832,10 +5654,14 @@ async function showContent(content, context = {}) {
   const url = rawUrl.trim();
   const type = getContentType(url, content?.type);
 
-  hideIdleScreen();
-  if (pairingArea) pairingArea.style.display = "none";
-  contentPanel.style.display = "block";
-  if (contentArea) contentArea.style.display = "block";
+  // Keep the static/idle screen visible while large assets download; reveal the
+  // content panel only once the asset is cached and ready to display.
+  const revealContentPanel = () => {
+    hideIdleScreen();
+    if (pairingArea) pairingArea.style.display = "none";
+    contentPanel.style.display = "block";
+    if (contentArea) contentArea.style.display = "block";
+  };
 
   setDebug(
     `Playing ${type} ${context.playlistId ? `[${context.playlistId} ${context.index + 1}/${context.total}]` : ""}`
@@ -5854,6 +5680,7 @@ async function showContent(content, context = {}) {
     let prefetched = tryConsumePrefetchedImage(url, context.index);
     if (prefetched) {
       playerState.activeElement = prefetched.element;
+      revealContentPanel();
       swapContentLayers({ instant: true });
       if (fromAvPlay) await stopAvPlayAfterHtmlHandoff();
       return {
@@ -5872,6 +5699,7 @@ async function showContent(content, context = {}) {
     prefetched = tryConsumePrefetchedImage(url, context.index);
     if (prefetched) {
       playerState.activeElement = prefetched.element;
+      revealContentPanel();
       swapContentLayers({ instant: true });
       if (fromAvPlay) await stopAvPlayAfterHtmlHandoff();
       return {
@@ -5888,6 +5716,7 @@ async function showContent(content, context = {}) {
     playerState.activeElement = await mountImageInLayer(backLayer, cache.localPath, {
       stopAvPlay: !fromAvPlay
     });
+    revealContentPanel();
     swapContentLayers({ instant: true });
     if (fromAvPlay) await stopAvPlayAfterHtmlHandoff();
     return {
@@ -5911,9 +5740,8 @@ async function showContent(content, context = {}) {
       throw new Error("Video cache path not available");
     }
     setDebug(cache.hit ? "Video cache hit. Playing local cached video..." : "Video cached. Playing local video...");
-    const remountingVideo =
-      !hasAvPlayStore() &&
-      (avPlayActive || !!playerState.activeVideoLocalPath);
+    if (!hasAvPlayer()) revealContentPanel();
+    const remountingVideo = avPlayActive || !!playerState.activeVideoLocalPath;
     playerState.pendingVideoRemount = remountingVideo;
     try {
       playerState.activeElement = await mountVideoInLayer(
@@ -5930,16 +5758,11 @@ async function showContent(content, context = {}) {
       playerState.pendingVideoRemount = false;
     }
     playerState.activeVideoLocalPath = cache.localPath;
-    if (hasAvPlayStore() && context.playlist) {
-      avPlayDual.context = {
-        playlist: context.playlist,
-        currentIndex: context.index,
-        layerEl: backLayer,
-        total: context.total
-      };
+    if (context.playlist) {
       const loopItems = getCurrentLoopItems(context.playlist);
       prefetchSeamlessNextVideoItem(context.playlist, loopItems, context.index);
     }
+    revealContentPanel();
     swapContentLayers({ instant: true });
     return {
       type: "video",
@@ -5951,13 +5774,19 @@ async function showContent(content, context = {}) {
   }
 
   if (type === "widget") {
+    const fromAvPlay = avPlayActive;
     const widget = await prepareWidgetPackage(content);
     if (!playerState.playlistPlaybackActive) {
       throw new Error("Playback cancelled before widget mount");
     }
     backLayer = prepareContentBackLayer();
-    playerState.activeElement = await mountIframeInLayer(backLayer, widget.launchUrl, { widget: true });
-    swapContentLayers();
+    playerState.activeElement = await mountIframeInLayer(backLayer, widget.launchUrl, {
+      widget: true,
+      stopAvPlay: !fromAvPlay
+    });
+    revealContentPanel();
+    swapContentLayers({ instant: true });
+    if (fromAvPlay) await stopAvPlayAfterHtmlHandoff();
     playerState.activeWidget = {
       destroy: () => {
         playerState.activeWidget = null;
@@ -5973,8 +5802,13 @@ async function showContent(content, context = {}) {
     };
   }
 
-  playerState.activeElement = await mountIframeInLayer(backLayer, url);
-  swapContentLayers();
+  const fromAvPlay = avPlayActive;
+  playerState.activeElement = await mountIframeInLayer(backLayer, url, {
+    stopAvPlay: !fromAvPlay
+  });
+  revealContentPanel();
+  swapContentLayers({ instant: true });
+  if (fromAvPlay) await stopAvPlayAfterHtmlHandoff();
 
   return {
     type: "web",
@@ -6239,14 +6073,18 @@ async function ensureContentCached(content, options = {}) {
 
 
 // Create local folders
-async function ensureDir(path) {
-  await AndroidPlatform.fs.ensureDir(path);
+function ensureDir(path) {
+  const files = getBuiltinFiles();
+  if (typeof files?.ensureDir !== "function") return Promise.resolve();
+  return files.ensureDir(path);
 }
 
-
 async function initStorage() {
+  const files = getBuiltinFiles();
   await ensureDir("downloads/tomorrowos");
-  await ensureDir(AndroidPlatform.fs.mediaDir);
+  await ensureDir(files?.mediaDir || "downloads/tomorrowos/staging");
+  await ensureDir("downloads/tomorrowos/current");
+  await ensureDir(files?.widgetRoot || "downloads/tomorrowos/current/widgets");
 }
 
 const storageReady = initStorage();
@@ -6363,7 +6201,10 @@ function dropMediaCache(type, url) {
 }
 
 function isLocalPathAvailable(path) {
-  return AndroidPlatform.fs.exists(path);
+  if (typeof path !== "string" || !path.trim()) return Promise.resolve(false);
+  const files = getBuiltinFiles();
+  if (typeof files?.exists !== "function") return Promise.resolve(true);
+  return files.exists(path).catch(() => false);
 }
 
 async function getCachedMediaPath(type, url) {
@@ -6458,14 +6299,25 @@ async function downloadToCache(url, fileName) {
 
 async function downloadToCacheNow(downloadUrl, fileName, sourceUrl = downloadUrl) {
   await storageReady;
-
+  const files = getBuiltinFiles();
+  if (typeof files?.download !== "function") {
+    throw new Error("Host builtinFiles.download API not available");
+  }
+  setDebug("Starting download...");
+  activeDownloads[fileName] = true;
   try {
-    setDebug("Starting download...");
-    const localPath = await AndroidPlatform.net.download(downloadUrl, fileName, (received, total) => {
-      setDebug(`Downloading... ${received}/${total}`);
-    });
-    setDebug(`Download completed: ${localPath}`);
-    return localPath;
+    const fullPath = await files.download(
+      {
+        url: downloadUrl,
+        destination: files.mediaDir || "downloads/tomorrowos/staging",
+        fileName
+      },
+      (receivedSize, totalSize) => {
+        setDebug(`Downloading... ${receivedSize}/${totalSize}`);
+      }
+    );
+    setDebug(`Download completed: ${fullPath}`);
+    return fullPath;
   } catch (err) {
     const message = err?.message || String(err);
     setDebug(`Download failed: ${message}`);
@@ -6473,12 +6325,24 @@ async function downloadToCacheNow(downloadUrl, fileName, sourceUrl = downloadUrl
       fileName,
       err: message
     });
-    throw err instanceof Error ? err : new Error(message);
+    throw new Error(message);
+  } finally {
+    delete activeDownloads[fileName];
   }
 }
 
 function cancelActiveDownloads() {
-  AndroidPlatform.net.cancelAll();
+  const files = getBuiltinFiles();
+  if (typeof files?.cancelDownload === "function") {
+    try {
+      files.cancelDownload();
+    } catch (err) {
+      setDebug(`Cancel download failed: ${err.message}`);
+    }
+  }
+  Object.keys(activeDownloads).forEach((key) => {
+    delete activeDownloads[key];
+  });
   downloadStartChain = Promise.resolve();
 }
 
@@ -6607,18 +6471,17 @@ async function getCachedWidgetEntryPath(cacheKey) {
 
 async function extractWidgetArchiveToLocal(packagePath, cacheKey) {
   await storageReady;
+  const files = getBuiltinFiles();
+  if (typeof files?.extract !== "function") {
+    throw new Error("Host builtinFiles.extract API not available for widget extraction");
+  }
 
   const folderName = getWidgetFolderName(cacheKey);
-  const targetDir = `${AndroidPlatform.fs.widgetRoot}/${folderName}_${Date.now()}`;
-  await ensureDir(AndroidPlatform.fs.widgetRoot);
+  const widgetRoot = files.widgetRoot || "downloads/tomorrowos/current/widgets";
+  const targetDir = `${widgetRoot}/${folderName}_${Date.now()}`;
+  await ensureDir(widgetRoot);
   await ensureDir(targetDir);
-
-  try {
-    await AndroidPlatform.fs.extract(packagePath, targetDir);
-  } catch (err) {
-    throw new Error(`Widget extract failed: ${err?.message || err}`);
-  }
-  return targetDir;
+  return files.extract(packagePath, targetDir);
 }
 
 async function findWidgetEntryPath(extractDir, entryFile) {
@@ -6636,10 +6499,16 @@ async function findWidgetEntryPath(extractDir, entryFile) {
 }
 
 function findFileByNameRecursively(rootPath, fileName, maxDepth) {
-  return AndroidPlatform.fs.findFile(rootPath, fileName, maxDepth);
+  const files = getBuiltinFiles();
+  if (typeof files?.findFile !== "function") return Promise.resolve(null);
+  return files.findFile(rootPath, fileName, maxDepth).catch(() => null);
 }
 
-async function toLocalFileUrl(path) {
-  if (typeof path !== "string" || !path.trim()) return path;
-  return AndroidPlatform.fs.toUrl(path);
+function toLocalFileUrl(path) {
+  if (typeof path !== "string" || !path.trim()) return Promise.resolve(path);
+  const files = getBuiltinFiles();
+  if (typeof files?.toUrl === "function") {
+    return files.toUrl(path).catch(() => toPlayableFileUri(path));
+  }
+  return Promise.resolve(toPlayableFileUri(path));
 }

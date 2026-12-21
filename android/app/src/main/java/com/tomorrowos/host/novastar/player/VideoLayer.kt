@@ -39,16 +39,11 @@ class VideoLayer(
     private val executors: HostExecutors,
     private val onEvent: (JSONObject) -> Unit
 ) {
-    private class Slot(val view: TextureView) {
-        var player: ExoPlayer? = null
-        var generation: Int = 0
-
-        /** Completes the play call that is waiting for a first frame. */
-        var pending: ((Result<Unit>) -> Unit)? = null
-    }
-
-    private val slots = arrayOf(Slot(TextureView(context)), Slot(TextureView(context)))
-    private var active = -1
+    private val view = TextureView(context)
+    private var player: ExoPlayer? = null
+    private var currentUrl: String? = null
+    private var generation: Int = 0
+    private var pending: ((Result<Unit>) -> Unit)? = null
     private var released = false
 
     @Volatile
@@ -56,16 +51,14 @@ class VideoLayer(
         private set
 
     init {
-        for (slot in slots) {
-            slot.view.visibility = View.INVISIBLE
-            slot.view.z = Z_IDLE
-            // Index 0 keeps the video under the web page, which has a higher z value.
-            container.addView(
-                slot.view,
-                0,
-                FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
-            )
-        }
+        view.visibility = View.INVISIBLE
+        view.z = Z_IDLE
+        // Index 0 keeps the video under the web page, which has a higher z value.
+        container.addView(
+            view,
+            0,
+            FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT)
+        )
     }
 
     /**
@@ -77,131 +70,138 @@ class VideoLayer(
             done(Result.failure(IllegalStateException("The player has been released")))
             return
         }
-        val nextIndex = if (active == 0) 1 else 0
-        val next = slots[nextIndex]
 
-        // A clip that was still starting on this view is replaced.
-        next.pending?.invoke(Result.failure(IllegalStateException("Replaced by another clip")))
-        releasePlayer(next)
-        next.generation += 1
-        val generation = next.generation
+        val existing = player
+        if (existing != null && currentUrl == url && pending == null) {
+            applyRotation(view, rotationDeg)
+            view.visibility = View.VISIBLE
+            view.z = Z_ACTIVE
+            existing.seekTo(seekMs.coerceAtLeast(0L))
+            existing.playWhenReady = true
+            if (existing.playbackState == Player.STATE_IDLE) {
+                existing.prepare()
+            }
+            state = "PLAYING"
+            done(Result.success(Unit))
+            return
+        }
 
-        applyRotation(next.view, rotationDeg)
-        next.view.z = Z_IDLE
-        next.view.visibility = View.VISIBLE
+        // A clip that was still starting is replaced.
+        pending?.invoke(Result.failure(IllegalStateException("Replaced by another clip")))
+        pending = null
+        executors.main.removeCallbacksAndMessages(this)
+        generation += 1
+        val currentGen = generation
 
-        val player = buildPlayer()
-        next.player = player
+        applyRotation(view, rotationDeg)
+        view.z = Z_ACTIVE
+        view.visibility = View.VISIBLE
+
+        val activePlayer = existing ?: createManagedPlayer()
+        currentUrl = url
 
         var finished = false
         val finish = fun(result: Result<Unit>) {
             if (finished) return
             finished = true
-            if (next.generation == generation) next.pending = null
-            executors.main.removeCallbacksAndMessages(next)
+            if (generation == currentGen) pending = null
+            executors.main.removeCallbacksAndMessages(this)
             done(result)
         }
-        next.pending = finish
+        pending = finish
 
         executors.main.postAtTime(
             Runnable {
-                if (next.generation == generation && !finished) {
-                    releasePlayer(next)
+                if (generation == currentGen && !finished) {
+                    releasePlayer()
+                    view.visibility = View.INVISIBLE
+                    view.z = Z_IDLE
+                    state = "NONE"
                     finish(Result.failure(IllegalStateException("Video playback timed out")))
                 }
             },
-            next,
+            this,
             SystemClock.uptimeMillis() + START_TIMEOUT_MS
         )
 
-        player.addListener(object : Player.Listener {
-            override fun onRenderedFirstFrame() {
-                if (next.generation != generation || finished) return
-                showSlot(nextIndex)
-                state = "PLAYING"
-                finish(Result.success(Unit))
-            }
-
-            override fun onPlaybackStateChanged(playbackState: Int) {
-                if (next.generation != generation) return
-                if (playbackState == Player.STATE_ENDED) {
-                    onEvent(event("ended", url, null))
-                }
-            }
-
-            override fun onPlayerError(error: PlaybackException) {
-                if (next.generation != generation) return
-                val message = error.message ?: error.errorCodeName
-                val wasOnScreen = active == nextIndex
-                releasePlayer(next)
-                if (wasOnScreen) {
-                    hideAll()
-                    active = -1
-                    state = "NONE"
-                }
-                onEvent(event("error", url, message))
-                finish(Result.failure(IllegalStateException(message)))
-            }
-        })
-
         try {
-            player.setVideoTextureView(next.view)
-            player.setMediaItem(MediaItem.fromUri(source), seekMs.coerceAtLeast(0L))
-            player.playWhenReady = true
-            player.prepare()
+            activePlayer.setVideoTextureView(view)
+            activePlayer.setMediaItem(MediaItem.fromUri(source), seekMs.coerceAtLeast(0L))
+            activePlayer.playWhenReady = true
+            activePlayer.prepare()
         } catch (error: RuntimeException) {
-            releasePlayer(next)
+            releasePlayer()
+            view.visibility = View.INVISIBLE
+            view.z = Z_IDLE
+            state = "NONE"
             finish(Result.failure(error))
         }
     }
 
+    private fun createManagedPlayer(): ExoPlayer {
+        val created = buildPlayer()
+        created.addListener(object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                if (player !== created) return
+                view.z = Z_ACTIVE
+                view.visibility = View.VISIBLE
+                state = "PLAYING"
+                val cb = pending
+                pending = null
+                cb?.invoke(Result.success(Unit))
+            }
+
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (player !== created) return
+                if (playbackState == Player.STATE_ENDED) {
+                    val endedUrl = currentUrl ?: ""
+                    onEvent(event("ended", endedUrl, null))
+                }
+            }
+
+            override fun onPlayerError(error: PlaybackException) {
+                if (player !== created) return
+                val message = error.message ?: error.errorCodeName
+                val failedUrl = currentUrl ?: ""
+                val cb = pending
+                pending = null
+                releasePlayer()
+                view.visibility = View.INVISIBLE
+                view.z = Z_IDLE
+                state = "NONE"
+                onEvent(event("error", failedUrl, message))
+                cb?.invoke(Result.failure(IllegalStateException(message)))
+            }
+        })
+        player = created
+        return created
+    }
+
     fun stop() {
-        for (slot in slots) {
-            slot.pending?.invoke(Result.failure(IllegalStateException("Playback was stopped")))
-            slot.generation += 1
-            releasePlayer(slot)
-        }
-        hideAll()
-        active = -1
+        pending?.invoke(Result.failure(IllegalStateException("Playback was stopped")))
+        pending = null
+        generation += 1
+        releasePlayer()
+        view.visibility = View.INVISIBLE
+        view.z = Z_IDLE
         state = "NONE"
     }
 
     fun release() {
         stop()
         released = true
-        for (slot in slots) container.removeView(slot.view)
+        container.removeView(view)
     }
 
-    // The new clip is raised above the old one, and the old player is released.
-    private fun showSlot(index: Int) {
-        val previousIndex = active
-        slots[index].view.z = Z_ACTIVE
-        active = index
-        if (previousIndex >= 0 && previousIndex != index) {
-            val previous = slots[previousIndex]
-            previous.generation += 1
-            previous.pending = null
-            releasePlayer(previous)
-            // The view stays visible below the new one, so it still has a surface for the next clip.
-            previous.view.z = Z_IDLE
-        }
-    }
-
-    private fun hideAll() {
-        for (slot in slots) {
-            slot.view.visibility = View.INVISIBLE
-            slot.view.z = Z_IDLE
-        }
-    }
-
-    private fun releasePlayer(slot: Slot) {
-        executors.main.removeCallbacksAndMessages(slot)
-        val player = slot.player ?: return
-        slot.player = null
+    private fun releasePlayer() {
+        executors.main.removeCallbacksAndMessages(this)
+        currentUrl = null
+        val p = player ?: return
+        player = null
         try {
-            player.stop()
-            player.clearVideoTextureView(slot.view)
-            player.release()
+            p.stop()
+            p.clearVideoTextureView(view)
+            p.release()
         } catch (error: RuntimeException) {
             // The player was already released.
         }
@@ -219,7 +219,7 @@ class VideoLayer(
             .build()
         val trackSelector = DefaultTrackSelector(context).apply {
             parameters = buildUponParameters()
-                .setExceedRendererCapabilitiesIfNecessary(false)
+                .setExceedRendererCapabilitiesIfNecessary(true)
                 .build()
         }
         return ExoPlayer.Builder(context)
